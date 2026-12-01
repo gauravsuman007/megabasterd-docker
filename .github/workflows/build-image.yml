@@ -18,9 +18,16 @@ on:
 
 jobs:
   build:
-    name: Build image
-    runs-on: ubuntu-20.04
-
+    # One native runner per CPU family: arm64 is never emulated.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Free disk space
         run: |
@@ -40,6 +47,8 @@ jobs:
           echo "::group::After"
           df -h /
           echo "::endgroup::"
+
+      - uses: actions/checkout@v4
 
       - name: Prepare
         id: prep
@@ -99,37 +108,138 @@ jobs:
           echo "tags=${TAGS}" >> $GITHUB_OUTPUT
           #echo "build_date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
 
-      - name: Setup QEMU
-        uses: docker/setup-qemu-action@v2
-        with:
-          platforms: arm,arm64,ppc64le,mips64,s390x
-
-      - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@v2
-
       - name: Login to DockerHub
-        if: ${{ steps.prep.outputs.is_release == 'yes' }}
-        uses: docker/login-action@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
 
-      - name: Build and push
-        uses: docker/build-push-action@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        id: image
+        uses: docker/build-push-action@v6
         with:
-          push: ${{ steps.prep.outputs.is_release == 'yes' }}
+          context: .
           provenance: false
-          platforms: ${{ env.PLATFORMS }}
-          tags: ${{ steps.prep.outputs.tags }}
           build-args: |
             DOCKER_IMAGE_VERSION=${{ steps.prep.outputs.label_version }}
-          cache-from: type=gha,scope=${{ env.DOCKER_IMAGE_NAME }}
-          cache-to: type=gha,mode=max,scope=${{ env.DOCKER_IMAGE_NAME }}
+          platforms: ${{ matrix.arch == 'amd64' && 'linux/amd64,linux/386' || 'linux/arm64/v8' }}
+          outputs: >-
+            ${{ (startsWith(github.ref, 'refs/tags/')) && 'type=image,"name=jlesage/jdownloader-2",push-by-digest=true,name-canonical=true,push=true' || 'type=cacheonly' }}
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
 
-      - name: Inspect
-        if: ${{ steps.prep.outputs.is_release == 'yes' }}
+      - name: Export image digest
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
         run: |
-          docker buildx imagetools inspect ${{ env.DOCKER_IMAGE_NAME }}:${{ steps.prep.outputs.version }}
+          mkdir -p /tmp/digests/image
+          touch "/tmp/digests/image/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: digest-image-${{ matrix.arch }}
+          path: /tmp/digests/image/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prepare
+        id: prep
+        run: |
+          # Determine the Docker container version.
+          VERSION=unknown
+          if [[ $GITHUB_REF =~ refs/tags/* ]]; then
+            # Git tag pushed: use tag as the version.
+            VERSION=${GITHUB_REF#refs/tags/}
+          elif [[ $GITHUB_REF =~ refs/heads/* ]]; then
+            # Git commit pushed: use the commit SHA as the version.
+            VERSION=${GITHUB_SHA::8}
+          elif [[ $GITHUB_REF =~ refs/pull/* ]]; then
+            # Pull request: use PR number as the version.
+            VERSION=pr-${{ github.event.number }}
+          else
+            echo "::error::Unexpected GITHUB_REF: $GITHUB_REF"
+            exit 1
+          fi
+          # Determine the version to put in container label.
+          LABEL_VERSION=${VERSION}
+          if [[ $GITHUB_REF =~ refs/tags/* ]]; then
+            # Do not include the starting 'v' of the version.
+            LABEL_VERSION=${VERSION:1}
+          fi
+          # Determine the Docker container tags.
+          TAGS="${{ env.DOCKER_IMAGE_NAME }}:${VERSION}"
+          if [[ $GITHUB_REF =~ refs/tags/* ]]; then
+            TAGS="$TAGS,${{ env.DOCKER_IMAGE_NAME }}:latest"
+          fi
+          # Determine the release type.
+          if [[ $GITHUB_REF =~ refs/tags/* ]]; then
+              IS_RELEASE=yes
+              if [[ $GITHUB_REF =~ -pre\.[0-9]+ ]]; then
+                  RELEASE_TYPE="pre"
+              else
+                  RELEASE_TYPE="standard"
+              fi
+          else
+              IS_RELEASE=no
+              RELEASE_TYPE="n/a"
+          fi
+          # Print results.
+          echo "::group::Results"
+          echo "Github reference: $GITHUB_REF"
+          echo "Release: $IS_RELEASE"
+          echo "Release type: $RELEASE_TYPE"
+          echo "Docker container version: $VERSION"
+          echo "Docker container version label: $LABEL_VERSION"
+          echo "Docker container tag(s): $TAGS"
+          echo "::endgroup::"
+          # Export outputs.
+          echo "is_release=${IS_RELEASE}" >> $GITHUB_OUTPUT
+          echo "release_type=${RELEASE_TYPE}" >> $GITHUB_OUTPUT
+          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          echo "label_version=${LABEL_VERSION}" >> $GITHUB_OUTPUT
+          echo "tags=${TAGS}" >> $GITHUB_OUTPUT
+          #echo "build_date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
+
+      - name: Login to DockerHub
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-image-*
+          path: /tmp/digests/image
+          merge-multiple: true
+
+      - name: Publish the multi-arch image manifest
+        working-directory: /tmp/digests/image
+        env:
+          IMAGES: "jlesage/jdownloader-2"
+          TAGS: ${{ steps.prep.outputs.tags }}
+        run: |
+          set -euo pipefail
+          for image in $(tr ',' ' ' <<< "$IMAGES"); do
+            args=()
+            while read -r tag; do
+              if [[ "$tag" == "$image:"* ]]; then args+=(-t "$tag"); fi
+            done < <(tr ',' '\n' <<< "$TAGS")
+            docker buildx imagetools create "${args[@]}" $(printf "$image@sha256:%s " *)
+            docker buildx imagetools inspect "${args[1]}"
+          done
 
       - name: Checkout
         uses: actions/checkout@v3
@@ -146,14 +256,14 @@ jobs:
 
   notification:
     name: Notification
-    needs: [ build ]
-    runs-on: ubuntu-20.04
+    needs: [ build, merge ]
+    runs-on: ubuntu-latest
     if: ${{ always() && github.event_name != 'pull_request' }}
 
     steps:
       - name: Pushover notification
         uses: desiderati/github-action-pushover@v1
         with:
-          job-status: ${{ needs.build.result }}
+          job-status: ${{ needs.build.result == 'success' && needs.merge.result != 'failure' && 'success' || 'failure' }}
           pushover-api-token: ${{ secrets.PUSHOVER_API_TOKEN }}
           pushover-user-key: ${{ secrets.PUSHOVER_USER_KEY }}
